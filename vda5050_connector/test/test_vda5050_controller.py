@@ -29,6 +29,8 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+import math
+
 from action_msgs.msg import GoalStatus
 import rclpy
 from rclpy.logging import LoggingSeverity
@@ -36,6 +38,8 @@ from rclpy.task import Future
 from rclpy.parameter import Parameter
 
 from uuid import uuid4
+
+import pytest
 
 from vda5050_connector_py.vda5050_controller import VDA5050Controller
 from vda5050_connector_py.vda5050_controller import OrderAcceptModes
@@ -51,6 +55,10 @@ from vda5050_msgs.msg import Action
 from vda5050_msgs.msg import ActionParameter
 from vda5050_msgs.msg import InstantActions
 from vda5050_msgs.msg import CurrentAction
+from vda5050_msgs.msg import Error
+from vda5050_msgs.msg import ErrorReference
+from vda5050_msgs.msg import SafetyState
+from vda5050_connector.srv import GetState
 
 
 def succeeded_result(action_type):
@@ -745,6 +753,48 @@ def test_vda5050_controller_node_stitch_order(
 
     assert node._current_state.last_node_id == "node3"
     assert node._current_state.last_node_sequence_id == 4
+
+
+@pytest.mark.parametrize(
+    "base_theta,stitch_theta,accepted",
+    [
+        (math.nan, math.nan, True),  # neither gives theta: the same node
+        (math.nan, 0.5, False),  # only one gives theta: not the same node position
+        (0.5, math.nan, False),
+    ],
+)
+def test_vda5050_controller_node_stitch_order_theta_not_given(
+    mocker,
+    adapter_node,
+    action_server_nav_to_node,
+    action_server_process_vda_action,
+    service_get_state,
+    service_supported_actions,
+    base_theta,
+    stitch_theta,
+    accepted,
+):
+    node = VDA5050Controller()
+    spy_accept_order = mocker.spy(node, "_accept_order")
+    spy_reject_order = mocker.spy(node, "_reject_order")
+
+    [base_order, stitch_order] = get_stitch_orders()
+    base_order.nodes[1].node_position.theta = base_theta
+    stitch_order.nodes[0].node_position.theta = stitch_theta
+
+    node.process_order(base_order)
+    rclpy.spin_once(node)
+    rclpy.spin_once(adapter_node)
+
+    spy_accept_order.reset_mock()
+    node.process_order(stitch_order)
+    if accepted:
+        spy_accept_order.assert_called_once_with(order=stitch_order, mode=OrderAcceptModes.STITCH)
+        spy_reject_order.assert_not_called()
+    else:
+        spy_accept_order.assert_not_called()
+        spy_reject_order.assert_called_once()
+        assert spy_reject_order.call_args.kwargs["error"] == OrderRejectErrors.ORDER_UPDATE_ERROR
 
 
 def test_vda5050_controller_node_reject_order(
@@ -1778,3 +1828,114 @@ def test_nav_to_node_drives_while_none_action_runs(
     spy_send_adapter_navigate_to_node.assert_called_once_with(
         edge=order.edges[1], node=order.nodes[2]
     )
+
+
+def test_vda5050_controller_reports_undecodable_order(
+    mocker,
+    adapter_node,
+    action_server_nav_to_node,
+    action_server_process_vda_action,
+    service_get_state,
+    service_supported_actions,
+):
+    # The bridge sets the error type; the controller adds the error to the state as given
+    node = VDA5050Controller()
+    error = Error(
+        error_type=OrderRejectErrors.VALIDATION_ERROR.value,
+        error_description="order rejected: cannot decode: missing field 'nodes'",
+        error_level=Error.WARNING,
+        error_references=[ErrorReference(reference_key="order_id", reference_value="o1")],
+    )
+
+    node._report_undecodable_order(error)
+
+    assert node._current_state.errors[-1] == error
+    assert node._current_state.errors[-1].error_type == "validationError"
+
+
+@pytest.mark.parametrize(
+    "e_stop, field_violation",
+    [
+        (SafetyState.MANUAL, True),
+        (SafetyState.AUTO_ACK, False),
+        (SafetyState.REMOTE, True),
+        (SafetyState.NONE, True),
+    ],
+)
+def test_vda5050_controller_state_from_adapter_safety_state(
+    mocker,
+    adapter_node,
+    action_server_nav_to_node,
+    action_server_process_vda_action,
+    service_get_state,
+    service_supported_actions,
+    e_stop,
+    field_violation,
+):
+    # The adapter's safety state is reported to master control
+    node = VDA5050Controller()
+    adapter_state = GetState.Response()
+    adapter_state.state.safety_state = SafetyState(e_stop=e_stop, field_violation=field_violation)
+
+    node._update_state_from_adapter(adapter_state)
+
+    assert node._current_state.safety_state.e_stop == e_stop
+    assert node._current_state.safety_state.field_violation == field_violation
+
+
+def test_vda5050_controller_state_from_adapter_safety_state_unset(
+    mocker,
+    adapter_node,
+    action_server_nav_to_node,
+    action_server_process_vda_action,
+    service_get_state,
+    service_supported_actions,
+):
+    # An adapter that leaves safety_state unset keeps the default: no e-stop, no field violation
+    node = VDA5050Controller()
+
+    node._update_state_from_adapter(GetState.Response())
+
+    assert node._current_state.safety_state.e_stop == SafetyState.NONE
+    assert not node._current_state.safety_state.field_violation
+
+
+def test_vda5050_controller_state_from_adapter_safety_state_cleared(
+    mocker,
+    adapter_node,
+    action_server_nav_to_node,
+    action_server_process_vda_action,
+    service_get_state,
+    service_supported_actions,
+):
+    # A reported e-stop and field violation clear once the adapter leaves safety_state unset again
+    node = VDA5050Controller()
+    adapter_state = GetState.Response()
+    adapter_state.state.safety_state = SafetyState(e_stop=SafetyState.MANUAL, field_violation=True)
+    node._update_state_from_adapter(adapter_state)
+    assert node._current_state.safety_state.e_stop == SafetyState.MANUAL
+    assert node._current_state.safety_state.field_violation
+
+    node._update_state_from_adapter(GetState.Response())
+
+    assert node._current_state.safety_state.e_stop == SafetyState.NONE
+    assert not node._current_state.safety_state.field_violation
+
+
+def test_vda5050_controller_state_from_adapter_field_violation_without_e_stop(
+    mocker,
+    adapter_node,
+    action_server_nav_to_node,
+    action_server_process_vda_action,
+    service_get_state,
+    service_supported_actions,
+):
+    # A field violation is kept when the adapter leaves e_stop empty
+    node = VDA5050Controller()
+    adapter_state = GetState.Response()
+    adapter_state.state.safety_state = SafetyState(e_stop="", field_violation=True)
+
+    node._update_state_from_adapter(adapter_state)
+
+    assert node._current_state.safety_state.e_stop == SafetyState.NONE
+    assert node._current_state.safety_state.field_violation

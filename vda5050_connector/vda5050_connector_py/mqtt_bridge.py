@@ -50,6 +50,7 @@ from vda5050_connector_py.utils import convert_ros_message_to_json
 from vda5050_connector_py.utils import get_vda5050_ts
 
 from vda5050_connector_py.vda5050_controller import DEFAULT_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS
+from vda5050_connector_py.vda5050_controller import OrderRejectErrors
 
 # ROS msgs / srvs / actions
 from vda5050_msgs.msg import Action as VDAAction
@@ -57,6 +58,8 @@ from vda5050_msgs.msg import ActionParameter as VDAActionParameter
 from vda5050_msgs.msg import Connection as VDAConnection
 from vda5050_msgs.msg import ControlPoint as VDAControlPoint
 from vda5050_msgs.msg import Edge as VDAEdge
+from vda5050_msgs.msg import Error as VDAError
+from vda5050_msgs.msg import ErrorReference as VDAErrorReference
 from vda5050_msgs.msg import InstantActions as VDAInstantActions
 from vda5050_msgs.msg import Node as VDANode
 from vda5050_msgs.msg import NodePosition as VDANodePosition
@@ -85,8 +88,13 @@ def generate_vda_order_msg(order):
     for node in vda_order["nodes"]:
         # Force all numbers to float. Values with no decimals are
         # interpret as integers, causing the validation errors
-        for k in ["x", "y", "theta"]:
+        for k in ["x", "y"]:
             node["node_position"][k] = float(node["node_position"][k])
+        # VDA 5050 2.x nodePosition.theta is optional ("the vehicle can plan the path by
+        # itself"); NaN means "not given". Only a missing theta is "not given": the schema
+        # doesn't allow null, so "theta": null raises TypeError and the order is ignored.
+        theta = node["node_position"].get("theta", float("nan"))
+        node["node_position"]["theta"] = float(theta)
         node["node_position"] = VDANodePosition(**node["node_position"])
         for action in node["actions"]:
             if "action_parameters" in action:
@@ -366,23 +374,58 @@ class MQTTBridge(Node):
         """MQTT client message callback."""
         try:
             msg_json = json_camel_to_snake_case(msg.payload)
+            if not isinstance(msg_json, dict):
+                raise ValueError("not a JSON object")
             self.logger.debug(f"Received '{msg_json}' from '{msg.topic}' topic")
-        except json.decoder.JSONDecodeError:
+        except ValueError as ex:
+            # JSONDecodeError, or UnicodeDecodeError for a payload that isn't UTF-8. Uncaught,
+            # it would end the MQTT client's network thread.
             self.logger.error(f"Failed to decode message: '{msg.payload}'")
+            if msg.topic.endswith("order"):
+                self._report_undecodable_order(None, ex)
             return
 
         try:
             if msg.topic.endswith("order"):
-                vda_order_msg = VDAOrder(**generate_vda_order_msg(msg_json))
+                try:
+                    vda_order_msg = VDAOrder(**generate_vda_order_msg(msg_json))
+                except (KeyError, ValueError, TypeError, AssertionError) as ex:
+                    # AssertionError: the generated message classes assert on a field of the
+                    # wrong type or out of range, and on an unknown field
+                    self.logger.warn(f"Rejecting invalid VDA5050 order: {ex}.")
+                    self._report_undecodable_order(msg_json, ex)
+                    return
                 self._order_pub.publish(msg=vda_order_msg)
             if msg.topic.endswith("instantActions"):
                 vda_instant_actions_message = VDAInstantActions(
                     **generate_vda_instant_action_msg(msg_json)
                 )
                 self._instant_actions_pub.publish(msg=vda_instant_actions_message)
-        except KeyError as ex:
+        except (KeyError, ValueError, TypeError, AssertionError) as ex:
+            # TypeError: e.g. float(None) for a null number; AssertionError: a field of the
+            # wrong type, out of range or unknown. Uncaught, any of these would end the MQTT
+            # client's network thread.
             self.logger.warn(f"Ignoring invalid VDA5050 message: {ex}.")
             return
+
+    def _report_undecodable_order(self, msg_json, ex):
+        """Tell the controller an order could not be decoded (VDA 5050 validationError)."""
+        reason = f"missing field {ex}" if isinstance(ex, KeyError) else str(ex)
+        references = []
+        if isinstance(msg_json, dict):
+            for key in ("order_id", "order_update_id"):
+                if key in msg_json:
+                    references.append(
+                        VDAErrorReference(reference_key=key, reference_value=str(msg_json[key]))
+                    )
+        self._order_errors_pub.publish(
+            VDAError(
+                error_type=OrderRejectErrors.VALIDATION_ERROR.value,
+                error_description=f"order rejected: cannot decode: {reason}",
+                error_level=VDAError.WARNING,
+                error_references=references,
+            )
+        )
 
     def on_disconnect_mqtt(self, client, userdata, rc):
         """MQTT client disconnect callback."""
@@ -445,6 +488,17 @@ class MQTTBridge(Node):
                 topic="order",
                 interface_name=self._interface_name
             ),
+            qos_profile=10,
+        )
+
+        self._order_errors_pub = self.create_publisher(
+            msg_type=VDAError,
+            topic=get_vda5050_ros2_topic(
+                manufacturer=self._manufacturer_name,
+                serial_number=self._serial_number,
+                topic="order",
+                interface_name=self._interface_name
+            ) + "_errors",
             qos_profile=10,
         )
 
@@ -531,7 +585,16 @@ class MQTTBridge(Node):
             major_version=self.vda5050_version_alias,
             interface_name=self._interface_name
         )
-        self._publish_to_topic(msg, topic)
+        if self.vda5050_version_alias == "v1":
+            self._publish_to_topic(msg, topic)
+            return
+        # VDA 5050 2.x renamed the 1.x "informations" field to "information". The ROS message
+        # keeps the 1.x name, which adapters use.
+        state = json.loads(convert_ros_message_to_json(msg))
+        state["information"] = state.pop("informations")
+        state = json.dumps(state)
+        self.logger.debug(f"Publishing MQTT message to topic {topic}: {state}")
+        self.mqtt_client.publish(topic, state)
 
     def _publish_connection(self, msg: VDAConnection):
         """
