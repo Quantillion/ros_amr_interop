@@ -15,6 +15,7 @@ endmacro()
 ## LIBRARY TEST PLUGINS
 set(plugins
   common/stub_nav_to_node.cpp
+  common/stub_nav_through_nodes.cpp
   common/stub_state_handlers.cpp
   common/stub_vda_actions.cpp
 )
@@ -29,9 +30,17 @@ add_dependencies_to_test(test_node_config)
 ament_add_gtest(test_plugin_load plugin_load/plugin_load_test.cpp)
 add_dependencies_to_test(test_plugin_load)
 
+# TEST - UTILS
+ament_add_gtest(test_utils_cpp utils/utils_test.cpp)
+add_dependencies_to_test(test_utils_cpp)
+
 # TEST - PLUGIN LOAD
 ament_add_gtest(test_handler_execution handler_execution/handler_execution_test.cpp)
 add_dependencies_to_test(test_handler_execution)
+
+# TEST - NAVIGATION GUARD
+ament_add_gtest(test_navigation_guard navigation_guard/navigation_guard_test.cpp)
+add_dependencies_to_test(test_navigation_guard)
 
 install(
   TARGETS test_plugins

@@ -33,6 +33,7 @@
 
 # Python dependencies
 from enum import Enum
+import math
 import itertools
 import functools
 
@@ -337,6 +338,19 @@ class VDA5050Controller(Node):
                 interface_name=self._interface_name
             ),
             callback=self.process_order,
+            qos_profile=10,
+        )
+
+        # Orders the bridge could not decode: report them as rejected
+        self._order_errors_sub = self.create_subscription(
+            msg_type=VDAError,
+            topic=get_vda5050_ros2_topic(
+                manufacturer=self._manufacturer_name,
+                serial_number=self._serial_number,
+                topic="order",
+                interface_name=self._interface_name
+            ) + "_errors",
+            callback=self._report_undecodable_order,
             qos_profile=10,
         )
 
@@ -717,7 +731,12 @@ class VDA5050Controller(Node):
                 "battery_state": order_state.state.battery_state,
                 "errors": current_errors + order_state.state.errors,
                 "informations": order_state.state.informations,
-                "operating_mode": order_state.state.operating_mode
+                "operating_mode": order_state.state.operating_mode,
+                "safety_state": VDASafetyState(
+                    # An adapter that leaves e_stop unset reports no e-stop
+                    e_stop=order_state.state.safety_state.e_stop or VDASafetyState.NONE,
+                    field_violation=order_state.state.safety_state.field_violation,
+                ),
             }
         )
 
@@ -1179,7 +1198,10 @@ class VDA5050Controller(Node):
         has_same_node_position = (
             last_node_position.x == stitch_node_position.x
             and last_node_position.y == stitch_node_position.y
-            and last_node_position.theta == stitch_node_position.theta
+            # theta is optional: NaN means "not given", and NaN != NaN
+            and (last_node_position.theta == stitch_node_position.theta
+                 or (math.isnan(last_node_position.theta)
+                     and math.isnan(stitch_node_position.theta)))
             and (last_node_position.allowed_deviation_x_y ==
                  stitch_node_position.allowed_deviation_x_y)
             and (last_node_position.allowed_deviation_theta ==
@@ -1417,6 +1439,11 @@ class VDA5050Controller(Node):
         self._update_state(
             {"errors": self._current_state.errors + [order_error]}, publish_now=True
         )
+
+    def _report_undecodable_order(self, error: VDAError):
+        """Add an order error published by the bridge to the state errors."""
+        self.logger.warn(error.error_description)
+        self._update_state({"errors": self._current_state.errors + [error]}, publish_now=True)
 
     def _cancel_order(self):
         """
